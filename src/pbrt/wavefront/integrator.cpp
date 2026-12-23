@@ -1,8 +1,12 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): "sppm" on the wavefront path (sppm.h), its photon
+// pass after each sample's camera pass and its estimate for the display server; the CK20
+// hybrid (hybrid.h), its photons before each sample, its picks, beams and MIS weights.
 
 #include <pbrt/wavefront/integrator.h>
+
 
 #include <pbrt/base/medium.h>
 #include <pbrt/cameras.h>
@@ -186,14 +190,25 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
     lightSampler = LightSampler::Create(lightSamplerName, allLights, alloc);
     LOG_VERBOSE("Finished creating light sampler");
 
-    if (scene.integrator.name != "path" && scene.integrator.name != "volpath")
+    // CausticsKit: SPPM, with the CPU integrator's parameters
+    bool useSPPM = scene.integrator.name == "sppm" && Options->useGPU;
+    if (!useSPPM && scene.integrator.name != "path" && scene.integrator.name != "volpath")
         Warning(&scene.integrator.loc,
                 "Ignoring specified integrator \"%s\": the wavefront integrator "
                 "always uses a \"volpath\" integrator.",
                 scene.integrator.name);
 
     // Integrator parameters
+    // CausticsKit: the hybrid, on the GPU; neither it nor SPPM regularizes
+    bool causticsSolver =
+        scene.integrator.parameters.GetOneBool("caustics_solver", false);
+    if (causticsSolver && (useSPPM || !Options->useGPU))
+        ErrorExit(&scene.integrator.loc,
+                  "\"caustics_solver\" needs --gpu and \"volpath\".");
     regularize = scene.integrator.parameters.GetOneBool("regularize", false);
+    if (regularize && (useSPPM || causticsSolver))
+        ErrorExit(&scene.integrator.loc, "\"regularize\" is not supported with \"%s\".",
+                  useSPPM ? "sppm" : "caustics_solver");
     maxDepth = scene.integrator.parameters.GetOneInt("maxdepth", 5);
 
     initializeVisibleSurface = film.UsesVisibleSurface();
@@ -237,6 +252,11 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
 
     pixelSampleState = SOA<PixelSampleState>(maxQueueSize, alloc);
 
+    // CausticsKit: the passes' state
+    if (useSPPM || causticsSolver)
+        photons = WavefrontPhotons(scene.integrator.parameters, film.PixelBounds().Area(),
+                                   causticsSolver, alloc);
+
     rayQueues[0] = alloc.new_object<RayQueue>(maxQueueSize, alloc);
     rayQueues[1] = alloc.new_object<RayQueue>(maxQueueSize, alloc);
 
@@ -274,6 +294,15 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
     }
 
     stats = alloc.new_object<Stats>(maxDepth, alloc);
+
+    // CausticsKit: last, so the library's device budgets only what pbrt leaves free
+    if (useSPPM) {
+        sppm = WavefrontSPPM();
+        sppm->Init(*this, scene, allLights, alloc);
+    } else if (causticsSolver) {
+        hybrid = WavefrontHybrid();
+        hybrid->Init(*this, scene, allLights, materials, namedMaterials, media, alloc);
+    }
 
 #ifdef PBRT_BUILD_GPU_RENDERER
     if (Options->useGPU) {
@@ -350,6 +379,8 @@ Float WavefrontPathIntegrator::Render() {
         if (sampleIndex < lastSampleIndex) {
             // Render image for sample _sampleIndex_
             LOG_VERBOSE("Starting to submit work for sample %d", sampleIndex);
+            if (hybrid)  // CausticsKit
+                hybrid->PhotonPass(*this, sampleIndex);
             for (int y0 = pixelBounds.pMin.y; y0 < pixelBounds.pMax.y;
                  y0 += scanlinesPerPass) {
                 // Generate camera rays for current scanline range
@@ -424,6 +455,8 @@ Float WavefrontPathIntegrator::Render() {
                         break;
 
                     EvaluateMaterialsAndBSDFs(wavefrontDepth, cameraMotion);
+                    if (hybrid)  // CausticsKit
+                        hybrid->Shade(*this, sampleIndex, wavefrontDepth);
 
                     // Do immediately so that we have space for shadow rays for subsurface..
                     TraceShadowRays(wavefrontDepth);
@@ -433,6 +466,9 @@ Float WavefrontPathIntegrator::Render() {
 
                 UpdateFilm();
             }
+
+            if (sppm)  // CausticsKit
+                sppm->PhotonPass(*this, sampleIndex);
 
             // Copy updated film pixels to buffer for the display server.
             if (Options->useGPU && !Options->displayServer.empty())
@@ -513,15 +549,19 @@ void WavefrontPathIntegrator::HandleEscapedRays() {
                              w.r_l[0], w.r_l[1], w.r_l[2], w.r_l[3]);
 
                     if (w.depth == 0 || w.specularBounce) {
-                        L += w.beta * Le / w.r_u.Average();
+                        Le = w.beta * Le / w.r_u.Average();
                     } else {
                         // Compute MIS-weighted radiance contribution from infinite light
                         LightSampleContext ctx = w.prevIntrCtx;
                         Float lightChoicePDF = lightSampler.PMF(ctx, light);
                         SampledSpectrum r_l =
                             w.r_l * lightChoicePDF * light.PDF_Li(ctx, w.rayd, true);
-                        L += w.beta * Le / (w.r_u + r_l).Average();
+                        Le = w.beta * Le / (w.r_u + r_l).Average();
                     }
+                    if (hybrid)  // CausticsKit
+                        Le *= hybrid->LightWeight(w.pixelIndex, light, w.prevIntrCtx,
+                                                  w.rayd, w.specularBounce);
+                    L += Le;
                 }
             }
 
@@ -562,6 +602,9 @@ void WavefrontPathIntegrator::HandleEmissiveIntersection() {
                 SampledSpectrum r_l = w.r_l * lightPDF;
                 L = w.beta * Le / (r_u + r_l).Average();
             }
+            if (hybrid)  // CausticsKit
+                L *= hybrid->LightWeight(w.pixelIndex, w.areaLight, w.prevIntrCtx, -w.wo,
+                                         w.specularBounce);
 
             PBRT_DBG("Added L %f %f %f %f for pixel index %d\n", L[0], L[1], L[2], L[3],
                      w.pixelIndex);
@@ -737,7 +780,10 @@ void WavefrontPathIntegrator::UpdateDisplayRGBFromFilm(Bounds2i pixelBounds) {
         "Update Display RGB Buffer", resolution.x * resolution.y,
         PBRT_CPU_GPU_LAMBDA(int index) {
             Point2i p(index % resolution.x, index / resolution.x);
-            displayRGB[index] = film.GetPixelRGB(p + pixelBounds.pMin);
+            // CausticsKit, SPPM: the estimate its last iteration left
+            displayRGB[index] =
+                sppm ? sppm->pixels[sppm->PixelIndex(p + pixelBounds.pMin)].L
+                     : film.GetPixelRGB(p + pixelBounds.pMin);
         });
 #endif  //  PBRT_BUILD_GPU_RENDERER
 }

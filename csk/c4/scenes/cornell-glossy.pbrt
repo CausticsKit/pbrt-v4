@@ -1,0 +1,37 @@
+# Test scene: Cornell-style box under an area light, with a glass ball and a mirror
+# ball (caustics), diffuse walls (interreflection) and a glossy coated floor.
+LookAt 0 -3.9 1  0 0 1  0 0 1
+Camera "perspective" "float fov" [ 40 ]
+Film "rgb" "string filename" [ "cornell-glossy.exr" ]
+    "integer xresolution" [ 128 ] "integer yresolution" [ 128 ]
+Sampler "zsobol" "integer pixelsamples" [ 64 ]
+Integrator "sppm" "integer maxdepth" [ 8 ] "float radius" [ 0.03 ]
+WorldBegin
+AttributeBegin
+    ReverseOrientation
+    AreaLightSource "diffuse" "rgb L" [ 12 12 12 ]
+    Material "diffuse" "rgb reflectance" [ 0 0 0 ]
+    Shape "bilinearmesh" "point3 P" [ -0.3 -0.3 1.99  0.3 -0.3 1.99  -0.3 0.3 1.99  0.3 0.3 1.99 ]
+AttributeEnd
+AttributeBegin
+    Material "coateddiffuse" "rgb reflectance" [ 0.5 0.5 0.5 ] "float roughness" [ 0.1 ]
+    Shape "bilinearmesh" "point3 P" [ -1 -1 0  1 -1 0  -1 1 0  1 1 0 ]
+    Material "diffuse" "rgb reflectance" [ 0.6 0.6 0.6 ]
+    Shape "bilinearmesh" "point3 P" [ -1 -1 2  1 -1 2  -1 1 2  1 1 2 ]
+    Shape "bilinearmesh" "point3 P" [ -1 1 0  1 1 0  -1 1 2  1 1 2 ]
+    Material "diffuse" "rgb reflectance" [ 0.6 0.1 0.1 ]
+    Shape "bilinearmesh" "point3 P" [ -1 -1 0  -1 1 0  -1 -1 2  -1 1 2 ]
+    Material "diffuse" "rgb reflectance" [ 0.1 0.6 0.1 ]
+    Shape "bilinearmesh" "point3 P" [ 1 -1 0  1 1 0  1 -1 2  1 1 2 ]
+AttributeEnd
+AttributeBegin
+    Material "dielectric" "float eta" [ 1.5 ]
+    Translate 0.45 -0.2 0.35
+    Shape "sphere" "float radius" [ 0.35 ]
+AttributeEnd
+AttributeBegin
+    Material "conductor" "spectrum eta" "metal-Ag-eta" "spectrum k" "metal-Ag-k"
+        "float roughness" [ 0 ]
+    Translate -0.45 0.3 0.35
+    Shape "sphere" "float radius" [ 0.35 ]
+AttributeEnd

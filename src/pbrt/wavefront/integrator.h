@@ -1,6 +1,8 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): the passes pbrt's kernels are instantiated for, and
+// the photons (photons.h), SPPM (sppm.h) and the CK20 hybrid (hybrid.h).
 
 #ifndef PBRT_WAVEFRONT_INTEGRATOR_H
 #define PBRT_WAVEFRONT_INTEGRATOR_H
@@ -20,6 +22,7 @@
 #include <pbrt/options.h>
 #include <pbrt/util/parallel.h>
 #include <pbrt/util/pstd.h>
+#include <pbrt/wavefront/photons.h>  // CausticsKit
 #include <pbrt/wavefront/workitems.h>
 #include <pbrt/wavefront/workqueue.h>
 
@@ -60,7 +63,7 @@ class WavefrontPathIntegrator {
     Float Render();
 
     void GenerateCameraRays(int y0, Transform movingFromcamera, int sampleIndex);
-    template <typename Sampler>
+    template <typename Sampler, CausticsPass pass>
     void GenerateCameraRays(int y0, Transform movingFromCamera, int sampleIndex);
 
     void GenerateRaySamples(int wavefrontDepth, int sampleIndex);
@@ -69,7 +72,9 @@ class WavefrontPathIntegrator {
 
     void TraceShadowRays(int wavefrontDepth);
     void SampleMediumInteraction(int wavefrontDepth);
-    template <typename PhaseFunction>
+    template <CausticsPass pass>
+    void SampleMediumInteraction(int wavefrontDepth);
+    template <typename PhaseFunction, CausticsPass pass>
     void SampleMediumScattering(int wavefrontDepth);
     void SampleSubsurface(int wavefrontDepth);
 
@@ -77,9 +82,11 @@ class WavefrontPathIntegrator {
     void HandleEmissiveIntersection();
 
     void EvaluateMaterialsAndBSDFs(int wavefrontDepth, Transform movingFromCamera);
-    template <typename ConcreteMaterial>
+    template <CausticsPass pass>
+    void EvaluateMaterialsAndBSDFs(int wavefrontDepth, Transform movingFromCamera);
+    template <typename ConcreteMaterial, CausticsPass pass>
     void EvaluateMaterialAndBSDF(int wavefrontDepth, Transform movingFromCamera);
-    template <typename ConcreteMaterial, typename TextureEvaluator>
+    template <typename ConcreteMaterial, typename TextureEvaluator, CausticsPass pass>
     void EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQueue, Transform movingFromCamera,
                                  int wavefrontDepth);
 
@@ -183,6 +190,12 @@ class WavefrontPathIntegrator {
 
     GetBSSRDFAndProbeRayQueue *bssrdfEvalQueue = nullptr;
     SubsurfaceScatterQueue *subsurfaceScatterQueue = nullptr;
+
+    // CausticsKit: each empty without it; by value, as Windows copies the integrator into
+    // each kernel (wavefront.cpp)
+    pstd::optional<WavefrontPhotons> photons;
+    pstd::optional<WavefrontSPPM> sppm;
+    pstd::optional<WavefrontHybrid> hybrid;
 
     RGB *displayRGB = nullptr, *displayRGBHost = nullptr;
     std::atomic<bool> *exitCopyThread;

@@ -1,6 +1,7 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): CreateMedia() consumes the media jobs by name.
 
 #include <pbrt/scene.h>
 
@@ -833,21 +834,19 @@ Medium BasicScene::GetMedium(const std::string &name, const FileLoc *loc) {
 }
 
 std::map<std::string, Medium> BasicScene::CreateMedia() {
+    // Consume results for asynchronously-created _Medium_ objects. CausticsKit: by name,
+    // through GetMedium(), since the camera job's GetMedium(), on any thread (this one
+    // too, inside TryGetResult()), erases from _mediumJobs_ while the mutex is unlocked.
+    std::vector<std::string> names;
     mediaMutex.lock();
-    if (!mediumJobs.empty()) {
-        // Consume results for asynchronously-created _Medium_ objects
-        LOG_VERBOSE("Consume media futures start");
-        for (auto &m : mediumJobs) {
-            while (mediaMap.find(m.first) == mediaMap.end()) {
-                pstd::optional<Medium> med = m.second->TryGetResult(&mediaMutex);
-                if (med)
-                    mediaMap[m.first] = *med;
-            }
-        }
-        LOG_VERBOSE("Consume media futures finished");
-        mediumJobs.clear();
-    }
+    for (const auto &m : mediumJobs)
+        names.push_back(m.first);
     mediaMutex.unlock();
+    LOG_VERBOSE("Consume media futures start");
+    for (const std::string &name : names)
+        GetMedium(name, nullptr);
+    LOG_VERBOSE("Consume media futures finished");
+    std::lock_guard<std::mutex> lock(mediaMutex);
     return mediaMap;
 }
 

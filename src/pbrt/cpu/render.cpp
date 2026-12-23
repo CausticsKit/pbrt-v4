@@ -1,6 +1,8 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): SPPM's library lookups are told whether the scene has
+// media, which they trace.
 
 #include <pbrt/cpu/render.h>
 
@@ -44,6 +46,21 @@ void RenderCPU(BasicScene &parsedScene) {
     parsedScene.CreateMaterials(textures, &namedMaterials, &materials);
     LOG_VERBOSE("Finished materials");
 
+    // CausticsKit: before CreateAggregate, which frees the shapes, and with the
+    // instances' shapes, as the wavefront integrator scans
+    bool haveScatteringMedia = false;
+    auto scan = [&](const auto &shapes) {
+        for (const auto &sh : shapes)
+            if (!sh.insideMedium.empty() || !sh.outsideMedium.empty())
+                haveScatteringMedia = true;
+    };
+    scan(parsedScene.shapes);
+    scan(parsedScene.animatedShapes);
+    for (const auto &definition : parsedScene.instanceDefinitions) {
+        scan(definition.second->shapes);
+        scan(definition.second->animatedShapes);
+    }
+
     Primitive accel = parsedScene.CreateAggregate(textures, shapeIndexToAreaLights, media,
                                                   namedMaterials, materials);
 
@@ -58,17 +75,14 @@ void RenderCPU(BasicScene &parsedScene) {
     LOG_VERBOSE("Finished creating integrator");
 
     // Helpful warnings
-    bool haveScatteringMedia = false;
-    for (const auto &sh : parsedScene.shapes)
-        if (!sh.insideMedium.empty() || !sh.outsideMedium.empty())
-            haveScatteringMedia = true;
-    for (const auto &sh : parsedScene.animatedShapes)
-        if (!sh.insideMedium.empty() || !sh.outsideMedium.empty())
-            haveScatteringMedia = true;
-
+    // CausticsKit: SPPM's library lookups trace media
+    auto *sppm = dynamic_cast<SPPMIntegrator *>(integrator.get());
+    if (sppm)
+        sppm->haveMedia = haveScatteringMedia;
     if (haveScatteringMedia && parsedScene.integrator.name != "volpath" &&
         parsedScene.integrator.name != "simplevolpath" &&
-        parsedScene.integrator.name != "bdpt" && parsedScene.integrator.name != "mlt")
+        parsedScene.integrator.name != "bdpt" && parsedScene.integrator.name != "mlt" &&
+        !(sppm && sppm->TracesMedia()))
         Warning("Scene has scattering media but \"%s\" integrator doesn't support "
                 "volume scattering. Consider using \"volpath\", \"simplevolpath\", "
                 "\"bdpt\", or \"mlt\".",

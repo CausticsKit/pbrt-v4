@@ -1,6 +1,7 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): SPPM writes its own image.
 
 #include <pbrt/wavefront/wavefront.h>
 
@@ -66,7 +67,10 @@ void RenderWavefront(BasicScene &scene) {
     integrator->camera.InitMetadata(&metadata);
     metadata.renderTimeSeconds = seconds;
     metadata.samplesPerPixel = integrator->sampler.SamplesPerPixel();
-    integrator->film.WriteImage(metadata);
+    if (integrator->sppm)
+        integrator->sppm->WriteImage(*integrator, metadata);
+    else
+        integrator->film.WriteImage(metadata);
 }
 
 }  // namespace pbrt

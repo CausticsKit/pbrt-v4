@@ -1,6 +1,7 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): SPPMIntegrator's "lookup" parameter.
 
 #ifndef PBRT_CPU_INTEGRATORS_H
 #define PBRT_CPU_INTEGRATORS_H
@@ -432,23 +433,29 @@ class MLTIntegrator : public Integrator {
     int nChains;
 };
 
+// SPPMLookup Definition: how photons find visible points (CausticsKit)
+enum class SPPMLookup { Grid, VisiblePoints, Photons };
+
 // SPPMIntegrator Definition
 class SPPMIntegrator : public Integrator {
   public:
     // SPPMIntegrator Public Methods
     SPPMIntegrator(Camera camera, Sampler sampler, Primitive aggregate,
                    std::vector<Light> lights, int photonsPerIteration, int maxDepth,
-                   Float initialSearchRadius, int seed, const RGBColorSpace *colorSpace)
+                   Float initialSearchRadius, Float initialVolumeRadius, int seed,
+                   const RGBColorSpace *colorSpace, SPPMLookup lookup)
         : Integrator(aggregate, lights),
           camera(camera),
           samplerPrototype(sampler),
           initialSearchRadius(initialSearchRadius),
+          initialVolumeRadius(initialVolumeRadius),
           maxDepth(maxDepth),
           photonsPerIteration(photonsPerIteration > 0
                                   ? photonsPerIteration
                                   : camera.GetFilm().PixelBounds().Area()),
           colorSpace(colorSpace),
-          digitPermutationsSeed(seed) {}
+          digitPermutationsSeed(seed),
+          lookup(lookup) {}
 
     static std::unique_ptr<SPPMIntegrator> Create(const ParameterDictionary &parameters,
                                                   const RGBColorSpace *colorSpace,
@@ -461,20 +468,26 @@ class SPPMIntegrator : public Integrator {
 
     void Render();
 
+    // CausticsKit: the library's lookups trace the scene's media, if the renderer finds
+    // any (cpu/render.cpp); grid ignores them, as pbrt's SPPM always has
+    bool TracesMedia() const { return haveMedia && lookup != SPPMLookup::Grid; }
+    bool haveMedia = false;
+
   private:
     // SPPMIntegrator Private Methods
-    SampledSpectrum SampleLd(const SurfaceInteraction &intr, const BSDF &bsdf,
+    SampledSpectrum SampleLd(const Interaction &intr, const BSDF *bsdf,
                              SampledWavelengths &lambda, Sampler sampler,
                              LightSampler lightSampler) const;
 
     // SPPMIntegrator Private Members
     Camera camera;
-    Float initialSearchRadius;
+    Float initialSearchRadius, initialVolumeRadius;
     Sampler samplerPrototype;
     int digitPermutationsSeed;
     int maxDepth;
     int photonsPerIteration;
     const RGBColorSpace *colorSpace;
+    SPPMLookup lookup;
 };
 
 // FunctionIntegrator Definition

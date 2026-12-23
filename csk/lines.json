@@ -1,0 +1,20 @@
+{
+ "about": "csk/lines.py's groups: each file the fork changes under paths goes to the first group with a matching pattern (fnmatch); a style counts its groups' lines.",
+ "master": "20e41fd83789f12550e2c31b2047898c9e20e46c",
+ "paths": ["CMakeLists.txt", "src"],
+ "groups": {
+  "measurement": ["src/pbrt/util/cskprofile.h", "src/pbrt/cpu/oracledups.h"],
+  "cpu sppm": ["src/pbrt/cpu/integrators.*", "src/pbrt/cpu/render.cpp"],
+  "gpu sppm": ["src/pbrt/wavefront/sppm.*"],
+  "gpu hybrid": ["src/pbrt/wavefront/hybrid.*"],
+  "gpu shared": ["src/pbrt/wavefront/photons.*", "src/pbrt/wavefront/causticskit.h"],
+  "gpu hooks": ["src/pbrt/wavefront/*", "src/pbrt/gpu/*"],
+  "build": ["CMakeLists.txt", "src/ext/*"],
+  "other": ["*"]
+ },
+ "styles": {
+  "CPU SPPM, three lookups": ["cpu sppm"],
+  "--gpu SPPM, both styles": ["gpu sppm", "gpu shared", "gpu hooks"],
+  "--gpu CK20 hybrid": ["gpu hybrid", "gpu shared", "gpu hooks"]
+ }
+}

@@ -1,6 +1,8 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): SPPM's visible points and photon paths in the material
+// kernels; the CK20 hybrid's caustic photons, receivers and MIS chain.
 
 #include <pbrt/pbrt.h>
 
@@ -22,6 +24,7 @@
 namespace pbrt {
 
 // EvaluateMaterialCallback Definition
+template <CausticsPass pass>
 struct EvaluateMaterialCallback {
     int wavefrontDepth;
     WavefrontPathIntegrator *integrator;
@@ -30,31 +33,49 @@ struct EvaluateMaterialCallback {
     template <typename ConcreteMaterial>
     void operator()() {
         if constexpr (!std::is_same_v<ConcreteMaterial, MixMaterial>)
-            integrator->EvaluateMaterialAndBSDF<ConcreteMaterial>(wavefrontDepth,
-                                                                  movingFromCamera);
+            integrator->EvaluateMaterialAndBSDF<ConcreteMaterial, pass>(wavefrontDepth,
+                                                                        movingFromCamera);
     }
 };
 
 // WavefrontPathIntegrator Surface Scattering Methods
 void WavefrontPathIntegrator::EvaluateMaterialsAndBSDFs(int wavefrontDepth,
                                                         Transform movingFromCamera) {
-    ForEachType(EvaluateMaterialCallback{wavefrontDepth, this, movingFromCamera},
+    // CausticsKit: SPPM's and the hybrid's camera passes have their own kernels
+    if (sppm)
+        EvaluateMaterialsAndBSDFs<CausticsPass::SPPMCamera>(wavefrontDepth,
+                                                            movingFromCamera);
+    else if (hybrid)
+        EvaluateMaterialsAndBSDFs<CausticsPass::HybridCamera>(wavefrontDepth,
+                                                              movingFromCamera);
+    else
+        EvaluateMaterialsAndBSDFs<CausticsPass::None>(wavefrontDepth, movingFromCamera);
+}
+
+template <CausticsPass pass>
+void WavefrontPathIntegrator::EvaluateMaterialsAndBSDFs(int wavefrontDepth,
+                                                        Transform movingFromCamera) {
+    ForEachType(EvaluateMaterialCallback<pass>{wavefrontDepth, this, movingFromCamera},
                 Material::Types());
 }
 
-template <typename ConcreteMaterial>
+// The photon pass's kernels, for photons.cpp
+template void WavefrontPathIntegrator::EvaluateMaterialsAndBSDFs<CausticsPass::Photons>(
+    int, Transform);
+
+template <typename ConcreteMaterial, CausticsPass pass>
 void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(int wavefrontDepth,
                                                       Transform movingFromCamera) {
     int index = Material::TypeIndex<ConcreteMaterial>();
     if (haveBasicEvalMaterial[index])
-        EvaluateMaterialAndBSDF<ConcreteMaterial, BasicTextureEvaluator>(
+        EvaluateMaterialAndBSDF<ConcreteMaterial, BasicTextureEvaluator, pass>(
             basicEvalMaterialQueue, movingFromCamera, wavefrontDepth);
     if (haveUniversalEvalMaterial[index])
-        EvaluateMaterialAndBSDF<ConcreteMaterial, UniversalTextureEvaluator>(
+        EvaluateMaterialAndBSDF<ConcreteMaterial, UniversalTextureEvaluator, pass>(
             universalEvalMaterialQueue, movingFromCamera, wavefrontDepth);
 }
 
-template <typename ConcreteMaterial, typename TextureEvaluator>
+template <typename ConcreteMaterial, typename TextureEvaluator, CausticsPass pass>
 void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQueue,
                                                       Transform movingFromCamera,
                                                       int wavefrontDepth) {
@@ -63,12 +84,19 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
     std::string desc = StringPrintf(
         "%s + BxDF eval (%s tex)", ConcreteMaterial::Name(),
         std::is_same_v<TextureEvaluator, BasicTextureEvaluator> ? "Basic" : "Universal");
+    desc += CausticsPassName(pass);  // CausticsKit
 
     RayQueue *nextRayQueue = NextRayQueue(wavefrontDepth);
     auto queue = evalQueue->Get<MaterialEvalWorkItem<ConcreteMaterial>>();
     ForAllQueued(
         desc.c_str(), queue, maxQueueSize,
         PBRT_CPU_GPU_LAMBDA(const MaterialEvalWorkItem<ConcreteMaterial> w) {
+            // CausticsKit; a plain if: nvcc refuses a constexpr if whose body first
+            // captures a variable
+            if (pass == CausticsPass::SPPMCamera &&
+                sppm->PathEnded(pixelSampleState.pPixel[w.pixelIndex]))
+                return;
+
             // Evaluate material and BSDF for ray intersection
             TextureEvaluator texEval;
             // Compute differentials for position and $(u,v)$ at intersection point
@@ -136,6 +164,25 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
             using ConcreteBxDF = typename ConcreteMaterial::BxDF;
             ConcreteBxDF bxdf = w.material->GetBxDF(texEval, ctx, lambda);
             BSDF bsdf(ctx.ns, ctx.dpdus, &bxdf);
+            // CausticsKit: SPPM's and the hybrid's photons, the camera passes' vertices
+            if (pass == CausticsPass::Photons) {
+                // Not *this: in a [*this] lambda, as PBRT_CPU_GPU_LAMBDA is on Windows,
+                // MSVC's default C++17 mode takes this for the object
+                photons->AtSurface<ConcreteBxDF>(hybrid, sppm, haveMedia, w, bsdf, ns,
+                                                 lambda, wavefrontDepth, nextRayQueue);
+                return;
+            }
+            if (pass == CausticsPass::SPPMCamera)
+                sppm->AtSurface(w, bsdf.Flags(), bxdf, ctx, lambda,
+                                pixelSampleState.pPixel[w.pixelIndex],
+                                pixelSampleState.cameraRayWeight[w.pixelIndex]);
+            bool receiver = false;
+            csk::mis::Chain chain;
+            if (pass == CausticsPass::HybridCamera)
+                receiver = hybrid->AtSurface(w, bsdf.Flags(), bxdf, ctx, camera,
+                                             movingFromCamera, lambda, wavefrontDepth,
+                                             &chain);
+
             // Handle terminated secondary wavelengths after BSDF creation
             if (lambda.SecondaryTerminated())
                 pixelSampleState.lambda[w.pixelIndex] = lambda;
@@ -197,10 +244,13 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
                          bsdfSample->f[0] * AbsDot(wi, ns) / bsdfSample->pdf);
 
                 // Update _r_u_ based on BSDF sample PDF
-                if (bsdfSample->pdfIsProportional)
-                    r_l = r_u / bsdf.PDF<ConcreteBxDF>(wo, bsdfSample->wi);
-                else
-                    r_l = r_u / bsdfSample->pdf;
+                Float pdf = bsdfSample->pdfIsProportional
+                                ? bsdf.PDF<ConcreteBxDF>(wo, bsdfSample->wi)
+                                : bsdfSample->pdf;
+                r_l = r_u / pdf;
+                if (pass == CausticsPass::HybridCamera)  // CausticsKit
+                    hybrid->AtSample(w.pixelIndex, Point3f(w.pi), receiver, &chain, pdf,
+                                     bsdf.Flags(), bsdfSample->IsSpecular());
 
                 // Update _etaScale_ accounting for BSDF scattering
                 Float etaScale = w.etaScale;
@@ -306,6 +356,12 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
 
                 // Enqueue shadow ray with tentative radiance contribution
                 SampledSpectrum Ld = beta * ls->L;
+                // CausticsKit
+                if (pass == CausticsPass::HybridCamera && hybrid->Lit(chain))
+                    Ld *= hybrid->NEEWeight(
+                        chain, light, LightSampleContext(w.pi, w.n, ns), wi,
+                        IsDeltaLight(light.Type()) ? bsdf.PDF<ConcreteBxDF>(wo, wi)
+                                                   : bsdfPDF);
                 Ray ray = SpawnRayTo(w.pi, w.n, w.time, ls->pLight.pi, ls->pLight.n);
                 // Initialize _ray_ medium if media are present
                 if (haveMedia)

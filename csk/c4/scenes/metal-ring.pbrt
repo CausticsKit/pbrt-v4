@@ -1,0 +1,20 @@
+# Test scene: reflective caustic (a cardioid) inside a gold half ring, lit by a
+# low point light; diffuse floor.
+LookAt 0 -3.5 6  0 0.4 0  0 0 1
+Camera "perspective" "float fov" [ 36 ]
+Film "rgb" "string filename" [ "metal-ring.exr" ]
+    "integer xresolution" [ 128 ] "integer yresolution" [ 128 ]
+Sampler "zsobol" "integer pixelsamples" [ 64 ]
+Integrator "sppm" "integer maxdepth" [ 6 ] "float radius" [ 0.05 ]
+WorldBegin
+LightSource "point" "point3 from" [ 0 -6 1.2 ] "rgb I" [ 60 60 60 ]
+AttributeBegin
+    Material "diffuse" "rgb reflectance" [ 0.6 0.6 0.6 ]
+    Shape "bilinearmesh" "point3 P" [ -6 -6 0  6 -6 0  -6 6 0  6 6 0 ]
+AttributeEnd
+AttributeBegin
+    Material "conductor" "spectrum eta" "metal-Au-eta" "spectrum k" "metal-Au-k"
+        "float roughness" [ 0 ]
+    Shape "cylinder" "float radius" [ 1.5 ] "float zmin" [ 0 ] "float zmax" [ 0.6 ]
+        "float phimax" [ 180 ]
+AttributeEnd

@@ -1,4 +1,4 @@
-
+# Modified by CausticsKit (2026): a reconfigure keeps the in-tree zlib (below).
 cmake_minimum_required (VERSION 3.12)
 
 if (MSVC)
@@ -30,7 +30,13 @@ set_property (TARGET deflate PROPERTY FOLDER "ext")
 ###########################################################################
 # zlib
 
-find_package (ZLIB)
+# The cache entries below, from an earlier configure, are this zlib's, which find_package
+# would take for a found one, leaving no zlibstatic target
+if (ZLIB_LIBRARY STREQUAL "zlibstatic" AND NOT TARGET zlibstatic)
+    unset (ZLIB_FOUND CACHE)
+else ()
+    find_package (ZLIB)
+endif ()
 if (NOT ZLIB_FOUND)
     # Build zlib
     set (ZLIB_BUILD_STATIC_LIBS ON CACHE BOOL " " FORCE)

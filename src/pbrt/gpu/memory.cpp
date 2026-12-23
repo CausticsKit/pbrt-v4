@@ -1,6 +1,7 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): CUDATrackedMemoryResource frees under its lock.
 
 #include <pbrt/gpu/memory.h>
 
@@ -43,9 +44,9 @@ void CUDATrackedMemoryResource::do_deallocate(void *p, size_t size, size_t align
     if (!p)
         return;
 
-    CUDA_CHECK(cudaFree(p));
-
+    // Locked first: once freed, p can be another thread's next allocation.
     std::lock_guard<std::mutex> lock(mutex);
+    CUDA_CHECK(cudaFree(p));
     auto iter = allocations.find(p);
     DCHECK(iter != allocations.end());
     allocations.erase(iter);

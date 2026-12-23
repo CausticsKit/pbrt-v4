@@ -1,0 +1,25 @@
+# Test scene: the caustic of a glass ball (constant IOR) under a spot light, seen through
+# a dispersive prism (glass-F11). Visible points behind the prism have terminated
+# secondary wavelengths while the caustic's photons do not.
+LookAt -3.47 -2.55 1  0.462 -3.279 1  0 0 1
+Camera "perspective" "float fov" [ 18 ]
+Film "rgb" "string filename" [ "caustic-prism.exr" ]
+    "integer xresolution" [ 128 ] "integer yresolution" [ 128 ]
+Sampler "zsobol" "integer pixelsamples" [ 64 ]
+Integrator "sppm" "integer maxdepth" [ 6 ] "float radius" [ 0.05 ]
+WorldBegin
+LightSource "spot" "point3 from" [ -4 -0.8 1 ] "point3 to" [ 0 -0.8 1 ]
+    "float coneangle" [ 15 ] "float conedeltaangle" [ 1 ] "rgb I" [ 40 40 40 ]
+Material "diffuse" "rgb reflectance" [ 0.6 0.6 0.6 ]
+Shape "bilinearmesh" "point3 P" [ 2.2 -6 -3  2.2 6 -3  2.2 -6 5  2.2 6 5 ]
+AttributeBegin
+    Material "dielectric" "float eta" [ 1.5 ]
+    Translate 0 -0.8 1
+    Shape "sphere" "float radius" [ 1 ]
+AttributeEnd
+# Equilateral prism, axis along z: outward-wound triangles
+Material "dielectric" "spectrum eta" "glass-F11"
+Shape "trianglemesh"
+    "point3 P" [ -0.365 -2.955 0  0.972 -2.274 0  0.893 -3.772 0
+                 -0.365 -2.955 2  0.972 -2.274 2  0.893 -3.772 2 ]
+    "integer indices" [ 0 1 2  3 5 4  0 3 4  0 4 1  1 4 5  1 5 2  2 5 3  2 3 0 ]

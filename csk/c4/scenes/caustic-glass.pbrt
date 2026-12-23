@@ -1,0 +1,21 @@
+# Test scene: refractive caustic from a point light through a glass ball
+# (constant IOR), on diffuse floor and wall.
+LookAt 5 -6 5  0.6 0 0.4  0 0 1
+Camera "perspective" "float fov" [ 32 ]
+Film "rgb" "string filename" [ "caustic-glass.exr" ]
+    "integer xresolution" [ 128 ] "integer yresolution" [ 128 ]
+Sampler "zsobol" "integer pixelsamples" [ 64 ]
+Integrator "sppm" "integer maxdepth" [ 6 ] "float radius" [ 0.08 ]
+WorldBegin
+LightSource "point" "point3 from" [ -3 0 4 ] "rgb I" [ 40 40 40 ]
+AttributeBegin
+    Material "diffuse" "rgb reflectance" [ 0.6 0.6 0.6 ]
+    Shape "bilinearmesh" "point3 P" [ -6 -6 0  6 -6 0  -6 6 0  6 6 0 ]
+    Material "diffuse" "rgb reflectance" [ 0.5 0.4 0.3 ]
+    Shape "bilinearmesh" "point3 P" [ -6 4 0  6 4 0  -6 4 6  6 4 6 ]
+AttributeEnd
+AttributeBegin
+    Material "dielectric" "float eta" [ 1.5 ]
+    Translate 0 0 1
+    Shape "sphere" "float radius" [ 1 ]
+AttributeEnd

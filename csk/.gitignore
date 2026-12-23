@@ -1,0 +1,4 @@
+# Scene variants that csk/c4/c4.py and csk/timing.py write beside the scenes, then delete
+*.csk-*.pbrt
+# timing.py imports c4.py
+__pycache__/

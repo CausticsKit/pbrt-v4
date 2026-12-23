@@ -1,3 +1,9 @@
+> **This is a fork of [pbrt-v4](https://github.com/mmp/pbrt-v4)** that renders
+> photon-mapped caustics with [CausticsKit](https://github.com/CausticsKit/causticskit),
+> a library that adds photon mapping to an existing renderer.
+> [CAUSTICSKIT.md](CAUSTICSKIT.md) says what the fork adds and how to build and run it.
+> Everything below this note is pbrt-v4's own README, unchanged.
+
 pbrt, Version 4
 ==================
 

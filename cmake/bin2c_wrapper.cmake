@@ -26,6 +26,8 @@
 
 # Taken from https://github.com/robertmaynard/code-samples/blob/master/posts/cmake_ptx/bin2c_wrapper.cmake
 # Modified to take a custom name instead of using the object name.
+# Modified by CausticsKit (2026): --padd 0, the NUL that aggregate.cpp's strlen needs
+# (pbrt-v4 dropped it in 6446512).
 
 set(file_contents)
 foreach(obj ${OBJECTS})
@@ -33,7 +35,7 @@ foreach(obj ${OBJECTS})
   get_filename_component(obj_dir ${obj} DIRECTORY)
 
   if(obj_ext MATCHES ".ptx")
-    set(args --name ${VAR_NAME} ${obj})
+    set(args --name ${VAR_NAME} --padd 0 ${obj})
     execute_process(COMMAND "${BIN_TO_C_COMMAND}" ${args}
                     WORKING_DIRECTORY ${obj_dir}
                     RESULT_VARIABLE result

@@ -1,6 +1,8 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): an SPPM iteration's or a hybrid pass's camera rays
+// share wavelengths and time.
 
 #include <pbrt/pbrt.h>
 
@@ -21,19 +23,32 @@ void WavefrontPathIntegrator::GenerateCameraRays(int y0, Transform movingFromCam
     auto generateRays = [=](auto sampler) {
         using ConcreteSampler = std::remove_reference_t<decltype(*sampler)>;
         if constexpr (!std::is_same_v<ConcreteSampler, MLTSampler> &&
-                      !std::is_same_v<ConcreteSampler, DebugMLTSampler>)
-            GenerateCameraRays<ConcreteSampler>(y0, movingFromCamera, sampleIndex);
+                      !std::is_same_v<ConcreteSampler, DebugMLTSampler>) {
+            // CausticsKit: SPPM's and the hybrid's camera passes have their own kernels
+            if (sppm)
+                GenerateCameraRays<ConcreteSampler, CausticsPass::SPPMCamera>(
+                    y0, movingFromCamera, sampleIndex);
+            else if (hybrid)
+                GenerateCameraRays<ConcreteSampler, CausticsPass::HybridCamera>(
+                    y0, movingFromCamera, sampleIndex);
+            else
+                GenerateCameraRays<ConcreteSampler, CausticsPass::None>(
+                    y0, movingFromCamera, sampleIndex);
+        }
     };
 
     sampler.DispatchCPU(generateRays);
 }
 
-template <typename ConcreteSampler>
+template <typename ConcreteSampler, CausticsPass pass>
 void WavefrontPathIntegrator::GenerateCameraRays(int y0, Transform movingFromCamera,
                                                  int sampleIndex) {
     RayQueue *rayQueue = CurrentRayQueue(0);
+    std::string desc = std::string("Generate camera rays") + CausticsPassName(pass);
     ParallelFor(
-        "Generate camera rays", maxQueueSize, PBRT_CPU_GPU_LAMBDA(int pixelIndex) {
+        desc.c_str(), maxQueueSize, PBRT_CPU_GPU_LAMBDA(int pixelIndex) {
+            if (pass == CausticsPass::HybridCamera)  // CausticsKit
+                hybrid->StartPath(pixelIndex);
             // Enqueue camera ray and set pixel state for sample
             // Compute pixel coordinates for _pixelIndex_
             Bounds2i pixelBounds = film.PixelBounds();
@@ -58,6 +73,12 @@ void WavefrontPathIntegrator::GenerateCameraRays(int y0, Transform movingFromCam
 
             // Generate _CameraSample_ and corresponding ray
             CameraSample cameraSample = GetCameraSample(pixelSampler, pPixel, filter);
+            // CausticsKit, SPPM: an iteration's paths share their wavelengths and their
+            // time (SPPMIntegrator::Render), as a hybrid pass's share its photons'
+            if (pass != CausticsPass::None) {
+                lambda = photons->Lambda(film, sampleIndex);
+                cameraSample.time = RadicalInverse(2, sampleIndex);
+            }
             pstd::optional<CameraRay> cameraRay =
                 camera.GenerateRay(cameraSample, lambda);
             if (cameraRay)

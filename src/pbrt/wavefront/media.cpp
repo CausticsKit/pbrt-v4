@@ -1,6 +1,8 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): SPPM's volume visible points and photon paths in the
+// media kernels; the hybrid's photon beams or points and camera queries.
 
 #include <pbrt/wavefront/integrator.h>
 
@@ -9,23 +11,36 @@
 namespace pbrt {
 
 // SampleMediumScatteringCallback Definition
+template <CausticsPass pass>
 struct SampleMediumScatteringCallback {
     int wavefrontDepth;
     WavefrontPathIntegrator *integrator;
     template <typename PhaseFunction>
     void operator()() {
-        integrator->SampleMediumScattering<PhaseFunction>(wavefrontDepth);
+        integrator->SampleMediumScattering<PhaseFunction, pass>(wavefrontDepth);
     }
 };
 
 // WavefrontPathIntegrator Participating Media Methods
 void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+    // CausticsKit: SPPM's and the hybrid's camera passes have their own kernels
+    if (sppm)
+        SampleMediumInteraction<CausticsPass::SPPMCamera>(wavefrontDepth);
+    else if (hybrid)
+        SampleMediumInteraction<CausticsPass::HybridCamera>(wavefrontDepth);
+    else
+        SampleMediumInteraction<CausticsPass::None>(wavefrontDepth);
+}
+
+template <CausticsPass pass>
+void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
     if (!haveMedia)
         return;
 
     RayQueue *nextRayQueue = NextRayQueue(wavefrontDepth);
+    std::string desc = std::string("Sample medium interaction") + CausticsPassName(pass);
     ForAllQueued(
-        "Sample medium interaction", mediumSampleQueue, maxQueueSize,
+        desc.c_str(), mediumSampleQueue, maxQueueSize,
         PBRT_CPU_GPU_LAMBDA(MediumSampleWorkItem w) {
             Ray ray = w.ray;
             Float tMax = w.tMax;
@@ -57,11 +72,22 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
             RaySamples raySamples = pixelSampleState.samples[w.pixelIndex];
             Float uDist = rng.Uniform<Float>();
             Float uMode = rng.Uniform<Float>();
+            pstd::optional<Point3f> collision;  // a hybrid photon's
 
             SampledSpectrum T_maj = SampleT_maj(
                 ray, tMax, uDist, rng, lambda,
                 [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
                     SampledSpectrum T_maj) {
+                    // CausticsKit, hybrid: a caustic photon ends at its first collision,
+                    // real in a homogeneous medium [CK20 7.2]
+                    if (pass == CausticsPass::Photons && hybrid) {
+                        collision = p;
+                        hybrid->StorePoint(w, p, ray.d, beta, r_u, T_maj, sigma_maj,
+                                           bool(mp.sigma_s), lambda, ray.medium,
+                                           wavefrontDepth);
+                        beta = SampledSpectrum(0.f);
+                        return false;
+                    }
                     PBRT_DBG("Medium event T_maj %f %f %f %f sigma_a %f %f %f %f sigma_s "
                              "%f %f "
                              "%f %f\n",
@@ -72,7 +98,7 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
                     // Add emission, if present.  Always do this and scale
                     // by sigma_a/sigma_maj rather than only doing it
                     // (without scaling) at absorption events.
-                    if (w.depth < maxDepth && mp.Le) {
+                    if (pass != CausticsPass::Photons && w.depth < maxDepth && mp.Le) {
                         Float pr = sigma_maj[0] * T_maj[0];
                         SampledSpectrum r_e = r_u * sigma_maj * T_maj / pr;
 
@@ -102,8 +128,20 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
                         // Scattering.
                         PBRT_DBG("scattered\n");
                         Float pr = T_maj[0] * mp.sigma_s[0];
-                        beta *= T_maj * mp.sigma_s / pr;
                         r_u *= T_maj * mp.sigma_s / pr;
+                        // CausticsKit, SPPM: a photon is stored weighted before sigma_s,
+                        // which the camera side holds
+                        if (pass == CausticsPass::Photons && sppm)
+                            sppm->StorePhoton(
+                                w.pixelIndex, w.depth, p, -ray.d, beta * T_maj / pr,
+                                r_u.Average(),
+                                uint16_t(2 | int(lambda.SecondaryTerminated())));
+                        if (pass == CausticsPass::SPPMCamera &&
+                            sppm->PathEnded(pixelSampleState.pPixel[w.pixelIndex])) {
+                            beta = SampledSpectrum(0.f);
+                            return false;
+                        }
+                        beta *= T_maj * mp.sigma_s / pr;
 
                         // Enqueue medium scattering work.
                         auto enqueue = [=](auto ptr) {
@@ -138,6 +176,11 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
                         return beta && r_u;
                     }
                 });
+            if (pass == CausticsPass::Photons && hybrid)  // CausticsKit
+                hybrid->AppendBeam(w, ray, tMax, collision, lambda,
+                                   *photons->base + w.pixelIndex, wavefrontDepth);
+            if (pass == CausticsPass::HybridCamera)
+                hybrid->QueueBeams(w, ray, tMax, lambda, rng, wavefrontDepth);
             if (!scattered && beta) {
                 beta *= T_maj / T_maj[0];
                 r_u *= T_maj / T_maj[0];
@@ -252,22 +295,35 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
     if (wavefrontDepth == maxDepth)
         return;
 
-    ForEachType(SampleMediumScatteringCallback{wavefrontDepth, this},
+    ForEachType(SampleMediumScatteringCallback<pass>{wavefrontDepth, this},
                 PhaseFunction::Types());
 }
 
-template <typename ConcretePhaseFunction>
+// The photon pass's kernels, for photons.cpp
+template void WavefrontPathIntegrator::SampleMediumInteraction<CausticsPass::Photons>(
+    int);
+
+template <typename ConcretePhaseFunction, CausticsPass pass>
 void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
     RayQueue *currentRayQueue = CurrentRayQueue(wavefrontDepth);
     RayQueue *nextRayQueue = NextRayQueue(wavefrontDepth);
 
-    std::string desc =
-        std::string("Sample direct/indirect - ") + ConcretePhaseFunction::Name();
+    std::string desc = std::string("Sample direct/indirect - ") +
+                       ConcretePhaseFunction::Name() + CausticsPassName(pass);
     ForAllQueued(
         desc.c_str(),
         mediumScatterQueue->Get<MediumScatterWorkItem<ConcretePhaseFunction>>(),
         maxQueueSize,
         PBRT_CPU_GPU_LAMBDA(const MediumScatterWorkItem<ConcretePhaseFunction> w) {
+            // CausticsKit
+            if (pass == CausticsPass::Photons) {
+                photons->AtScatter(w, nextRayQueue);
+                return;
+            }
+            if (pass == CausticsPass::SPPMCamera)
+                sppm->AtScatter(w, pixelSampleState.pPixel[w.pixelIndex],
+                                pixelSampleState.cameraRayWeight[w.pixelIndex]);
+
             RaySamples raySamples = pixelSampleState.samples[w.pixelIndex];
             Vector3f wo = w.wo;
 
@@ -337,6 +393,9 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
                 }
                 beta /= 1 - q;
             }
+
+            if (pass == CausticsPass::HybridCamera)  // CausticsKit
+                hybrid->AtScatter(w.pixelIndex, w.p, phaseSample->pdf);
 
             Ray ray(w.p, phaseSample->wi, w.time, w.medium);
             bool specularBounce = false;

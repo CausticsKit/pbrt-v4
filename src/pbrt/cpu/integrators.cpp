@@ -1,12 +1,15 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): SPPMIntegrator's "lookup" parameter, with lookups on
+// CausticsKit, and the hooks of the fork's profiling and duplicate-credit builds.
 
 #include <pbrt/cpu/integrators.h>
 
 #include <pbrt/bsdf.h>
 #include <pbrt/bssrdf.h>
 #include <pbrt/cameras.h>
+#include <pbrt/cpu/oracledups.h>
 #include <pbrt/film.h>
 #include <pbrt/filters.h>
 #include <pbrt/interaction.h>
@@ -22,6 +25,7 @@
 #include <pbrt/util/color.h>
 #include <pbrt/util/colorspace.h>
 #include <pbrt/util/containers.h>
+#include <pbrt/util/cskprofile.h>
 #include <pbrt/util/display.h>
 #include <pbrt/util/error.h>
 #include <pbrt/util/file.h>
@@ -40,7 +44,10 @@
 #include <pbrt/util/stats.h>
 #include <pbrt/util/string.h>
 
+#include <causticskit/causticskit.hpp>
+
 #include <algorithm>
+#include <optional>
 
 namespace pbrt {
 
@@ -2758,6 +2765,10 @@ STAT_INT_DISTRIBUTION(
     gridCellsPerVisiblePoint);
 STAT_MEMORY_COUNTER("Memory/SPPM Pixels", pixelMemoryBytes);
 STAT_MEMORY_COUNTER("Memory/SPPM BSDF and Grid Memory", sppmMemoryArenaBytes);
+// CausticsKit: what the library lookups store
+STAT_COUNTER("Stochastic Progressive Photon Mapping/Visible points indexed",
+             visiblePointsIndexed);
+STAT_COUNTER("Stochastic Progressive Photon Mapping/Photons stored", photonsStored);
 
 // SPPMPixel Definition
 struct SPPMPixel {
@@ -2768,12 +2779,19 @@ struct SPPMPixel {
         // VisiblePoint Public Methods
         VisiblePoint() = default;
         VisiblePoint(const Point3f &p, const Vector3f &wo, const BSDF &bsdf,
-                     const SampledSpectrum &beta, bool secondaryLambdaTerminated)
+                     const SampledSpectrum &beta, bool secondaryLambdaTerminated,
+                     PhaseFunction phase = nullptr)
             : p(p),
               wo(wo),
               bsdf(bsdf),
               beta(beta),
-              secondaryLambdaTerminated(secondaryLambdaTerminated) {}
+              secondaryLambdaTerminated(secondaryLambdaTerminated),
+              phase(phase) {}
+        // CausticsKit: a visible point in a medium has a phase function in its BSDF's
+        // place
+        SampledSpectrum f(Vector3f wi) const {
+            return phase ? SampledSpectrum(phase.p(wo, wi)) : bsdf.f(wo, wi);
+        }
 
         // VisiblePoint Public Members
         Point3f p;
@@ -2781,6 +2799,7 @@ struct SPPMPixel {
         BSDF bsdf;
         SampledSpectrum beta;
         bool secondaryLambdaTerminated;
+        PhaseFunction phase;
 
     } vp;
     AtomicFloat Phi_i[3];
@@ -2807,7 +2826,70 @@ static bool ToGrid(Point3f p, const Bounds3f &bounds, const int gridRes[3], Poin
     return inBounds;
 }
 
+// SPPMPhoton Definition: the photons lookup's record (CausticsKit)
+struct SPPMPhoton {
+    Vector3f wi;
+    SampledSpectrum beta;
+    // Its path's r_u averaged: the spectral MIS divisor (Wilkie et al. 2014)
+    Float r_u;
+};
+
+// A credit at the hero alone takes the photon's hero weight, without its MIS
+static Float SPPMMISDivisor(const SampledWavelengths &lambda, Float r_u) {
+    return lambda.SecondaryTerminated() ? 1 : r_u;
+}
+
 // SPPM Method Definitions
+// CausticsKit: delta tracking along _ray_ up to _tMax_, as pbrt's wavefront kernel does
+// (wavefront/media.cpp), for SPPM's camera and photon paths. Returns the real scatter, if
+// any, with _beta_ and _*r_u_ (as pbrt's volpath keeps it) carried through it and _*Phi_
+// set to its weight before sigma_s; _beta_ is zero if the path is absorbed. The emission
+// met on the way is added to _*Le_.
+static pstd::optional<MediumInteraction> TrackMedium(
+    const Ray &ray, Float tMax, const SampledWavelengths &lambda, SampledSpectrum &beta,
+    SampledSpectrum *r_u, SampledSpectrum *Phi, SampledSpectrum *Le) {
+    RNG rng(Hash(ray.o, tMax), Hash(ray.d));
+    Float uDist = rng.Uniform<Float>(), uMode = rng.Uniform<Float>();
+    pstd::optional<MediumInteraction> scatter;
+    SampledSpectrum T_maj = SampleT_maj(
+        ray, tMax, uDist, rng, lambda,
+        [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
+            SampledSpectrum T_maj) {
+            if (Le && mp.Le)
+                *Le += beta * T_maj * mp.sigma_a * mp.Le / (sigma_maj[0] * T_maj[0]);
+            Float pAbsorb = mp.sigma_a[0] / sigma_maj[0];
+            Float pScatter = mp.sigma_s[0] / sigma_maj[0];
+            int mode = SampleDiscrete(
+                {pAbsorb, pScatter, std::max<Float>(0, 1 - pAbsorb - pScatter)}, uMode);
+            if (mode == 0) {
+                beta = SampledSpectrum(0.f);
+                return false;
+            } else if (mode == 1) {
+                Float pdf = T_maj[0] * mp.sigma_s[0];
+                if (Phi)
+                    *Phi = beta * T_maj / pdf;
+                beta *= T_maj * mp.sigma_s / pdf;
+                if (r_u)
+                    *r_u *= T_maj * mp.sigma_s / pdf;
+                scatter = MediumInteraction(p, -ray.d, ray.time, ray.medium, mp.phase);
+                return false;
+            }
+            SampledSpectrum sigma_n = ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
+            Float pdf = T_maj[0] * sigma_n[0];
+            beta = pdf == 0 ? SampledSpectrum(0.f) : beta * T_maj * sigma_n / pdf;
+            if (r_u)
+                *r_u *= T_maj * sigma_n / pdf;
+            uMode = rng.Uniform<Float>();
+            return bool(beta);
+        });
+    if (beta && !scatter) {
+        beta *= T_maj / T_maj[0];
+        if (r_u)
+            *r_u *= T_maj / T_maj[0];
+    }
+    return scatter;
+}
+
 void SPPMIntegrator::Render() {
     // Initialize local variables for _SPPMIntegrator::Render()_
     if (Options->recordPixelStatistics)
@@ -2842,7 +2924,31 @@ void SPPMIntegrator::Render() {
     pstd::vector<DigitPermutation> *digitPermutations(
         ComputeRadicalInversePermutations(digitPermutationsSeed));
 
+    // CausticsKit: the library lookups' device
+    csk::DeviceDesc deviceDesc;
+    deviceDesc.threads = RunningThreads();
+    csk::Device device(deviceDesc);
+    auto deviceError = [&]() {
+        std::string message;
+        device.error(&message);
+        ErrorExit("CausticsKit: %s", message);
+    };
+    // visiblepoints, the visible-points style: a map of the visible points and radii
+    csk::PhotonDeposits<SPPMPixel *> visiblePoints(device);
+    csk::PhotonMap visiblePointMap(device);
+    // photons, the photon-storing style: a map of the photons that a visible point's
+    // ball may hold, as the cull mask tells them [Kern et al. 2023, sec. 3.7]
+    csk::PhotonDeposits<SPPMPhoton> photons(device);
+    csk::PhotonMap photonMap(device);
+    csk::CullMask cullMask(device, initialSearchRadius);
+    csk::CullMaskView cull = cullMask.view();
+    // Profiling: SPPM_PROF_NOCULL=1 stores every photon (csk/prof/run.py cull)
+    PBRT_PROFILING(if (getenv("SPPM_PROF_NOCULL")) cull = csk::CullMaskView{};)
+
     for (int iter = 0; iter < nIterations; ++iter) {
+        PBRT_PROFILING(PhaseTimes prof(iter + 1); prof.Begin("camera");)
+        PBRT_PROFILING(
+            SPPMDump dump(iter + 1, film.GetFilename(), lookup == SPPMLookup::Photons);)
         // Connect to display server for SPPM if requested
         if (iter == 0 && !Options->displayServer.empty()) {
             DisplayDynamic(
@@ -2868,11 +2974,23 @@ void SPPMIntegrator::Render() {
         const SampledWavelengths passLambda = film.SampleWavelengths(uLambda);
 
         Float timeSample = RadicalInverse(2, iter);
+        // CausticsKit: the iteration's radius of the visible points in media, shrinking
+        // in 3D by alpha = 4 / (d + 4) = 4/7, from Knaus and Zwicker 2011's rates
+        Float volumeRadius =
+            csk::radius::global(initialVolumeRadius, Float(4) / Float(7), iter, 3);
 
         ParallelFor2D(pixelBounds, [&](Bounds2i tileBounds) {
             // Follow camera paths for _tileBounds_ in image for SPPM
             ScratchBuffer &scratchBuffer = threadScratchBuffers.Get();
             Sampler sampler = threadSamplers.Get();
+            // CausticsKit, visiblepoints: the tile's visible points, keyed by its first
+            // pixel
+            std::optional<csk::PhotonDeposits<SPPMPixel *>::Block> vpBlock;
+            if (lookup == SPPMLookup::VisiblePoints) {
+                Vector2i d = tileBounds.pMin - pixelBounds.pMin;
+                vpBlock.emplace(
+                    visiblePoints.block(d.y * pixelBounds.Diagonal().x + d.x));
+            }
             for (Point2i pPixel : tileBounds) {
                 sampler.StartPixelSample(pPixel, iter);
                 // Generate camera ray for pixel for SPPM
@@ -2897,6 +3015,48 @@ void SPPMIntegrator::Render() {
                 while (true) {
                     ++totalPhotonSurfaceInteractions;
                     pstd::optional<ShapeIntersection> si = Intersect(ray);
+                    // CausticsKit: in a medium, a real scatter is a vertex, and the
+                    // path's first is its visible point
+                    if (ray.medium && TracesMedia()) {
+                        SampledSpectrum Le(0.f);
+                        pstd::optional<MediumInteraction> scatter = TrackMedium(
+                            ray, si ? si->tHit : Infinity, lambda, beta, nullptr, nullptr,
+                            depth < maxDepth ? &Le : nullptr);
+                        if (Le)
+                            pixel.Ld += film.ToOutputRGB(Le, lambda);
+                        if (!beta)
+                            break;
+                        if (scatter) {
+                            // As at a surface: the depth, direct light, the visible
+                            // point, then a phase-sampled segment for MIS'd emission
+                            if (depth++ == maxDepth || haveSetVisiblePoint)
+                                break;
+                            PhaseFunction phase = scatter->phase;
+                            pixel.Ld += film.ToOutputRGB(
+                                beta * SampleLd(*scatter, nullptr, lambda, sampler,
+                                                &lightSampler),
+                                lambda);
+                            pixel.vp = SPPMPixel::VisiblePoint(
+                                scatter->p(), scatter->wo, BSDF(), beta,
+                                lambda.SecondaryTerminated(), phase);
+                            haveSetVisiblePoint = true;
+                            csk::Vec3f x(pixel.vp.p.x, pixel.vp.p.y, pixel.vp.p.z);
+                            if (vpBlock && beta)
+                                vpBlock->push({x, float(volumeRadius)}, &pixel);
+                            else if (lookup == SPPMLookup::Photons)
+                                cull.mark(x, float(volumeRadius));
+                            pstd::optional<PhaseFunctionSample> ps =
+                                phase.Sample_p(scatter->wo, sampler.Get2D());
+                            if (!ps || ps->pdf == 0)
+                                break;
+                            beta *= ps->p / ps->pdf;
+                            p_b = ps->pdf;
+                            specularBounce = false;
+                            prevIntrCtx = LightSampleContext(*scatter);
+                            ray = RayDifferential(scatter->SpawnRay(ps->wi));
+                            continue;
+                        }
+                    }
                     // Accumulate light contributions for ray with no intersection
                     if (!si) {
                         SampledSpectrum L(0.f);
@@ -2957,7 +3117,7 @@ void SPPMIntegrator::Render() {
 
                     // Accumulate direct illumination at SPPM camera ray intersection
                     SampledSpectrum Ld =
-                        SampleLd(isect, bsdf, lambda, sampler, &lightSampler);
+                        SampleLd(isect, &bsdf, lambda, sampler, &lightSampler);
                     if (Ld)
                         pixel.Ld += film.ToOutputRGB(beta * Ld, lambda);
 
@@ -2967,6 +3127,15 @@ void SPPMIntegrator::Render() {
                         pixel.vp = {isect.p(), wo, bsdf, beta,
                                     lambda.SecondaryTerminated()};
                         haveSetVisiblePoint = true;
+                        // CausticsKit: index it with its pixel's radius (visiblepoints),
+                        // or mark the ball its gather will search (photons)
+                        csk::Vec3f p(pixel.vp.p.x, pixel.vp.p.y, pixel.vp.p.z);
+                        if (vpBlock && beta)
+                            vpBlock->push(
+                                {p, float(pixel.radius) PBRT_ORACLE_DUPS(*1.001f)},
+                                &pixel);
+                        else if (lookup == SPPMLookup::Photons)
+                            cull.mark(p, float(pixel.radius));
                     }
 
                     // Spawn ray from SPPM camera path vertex
@@ -2994,96 +3163,117 @@ void SPPMIntegrator::Render() {
             }
         });
         progress.Update();
+        PBRT_PROFILING(prof.Begin("index");)
         // Create grid of all SPPM visible points
-        // Allocate grid for SPPM visible points
         int hashSize = NextPrime(nPixels);
-        std::vector<std::atomic<SPPMPixelListNode *>> grid(hashSize);
-
-        // Compute grid bounds for SPPM visible points
+        std::vector<std::atomic<SPPMPixelListNode *>> grid;
         Bounds3f gridBounds;
-        Float maxRadius = 0;
-        for (const SPPMPixel &pixel : pixels) {
-            if (!pixel.vp.beta)
-                continue;
-            Bounds3f vpBound = Expand(Bounds3f(pixel.vp.p), pixel.radius);
-            gridBounds = Union(gridBounds, vpBound);
-            maxRadius = std::max(maxRadius, pixel.radius);
+        int gridRes[3];
+        csk::PhotonMapView<SPPMPixel *> vpView;  // CausticsKit, visiblepoints
+        if (lookup == SPPMLookup::Grid) {
+            // Allocate grid for SPPM visible points
+            grid = std::vector<std::atomic<SPPMPixelListNode *>>(hashSize);
+
+            // Compute grid bounds for SPPM visible points
+            Float maxRadius = 0;
+            for (const SPPMPixel &pixel : pixels) {
+                if (!pixel.vp.beta)
+                    continue;
+                Bounds3f vpBound = Expand(Bounds3f(pixel.vp.p), pixel.radius);
+                gridBounds = Union(gridBounds, vpBound);
+                maxRadius = std::max(maxRadius, pixel.radius);
+            }
+
+            // Compute resolution of SPPM grid in each dimension
+            Vector3f diag = gridBounds.Diagonal();
+            Float maxDiag = MaxComponentValue(diag);
+            int baseGridRes = int(maxDiag / maxRadius);
+            for (int i = 0; i < 3; ++i)
+                gridRes[i] = std::max<int>(baseGridRes * diag[i] / maxDiag, 1);
+
+            // Add visible points to SPPM grid
+            ParallelFor2D(pixelBounds, [&](Bounds2i tileBounds) {
+                ScratchBuffer &scratchBuffer = threadScratchBuffers.Get();
+                for (Point2i pPixel : tileBounds) {
+                    SPPMPixel &pixel = pixels[pPixel];
+                    if (pixel.vp.beta) {
+                        // Add pixel's visible point to applicable grid cells
+                        // Find grid cell bounds for pixel's visible point, _pMin_ and
+                        // _pMax_
+                        Float r = pixel.radius;
+                        Point3i pMin, pMax;
+                        ToGrid(pixel.vp.p - Vector3f(r, r, r), gridBounds, gridRes,
+                               &pMin);
+                        ToGrid(pixel.vp.p + Vector3f(r, r, r), gridBounds, gridRes,
+                               &pMax);
+
+                        for (int z = pMin.z; z <= pMax.z; ++z)
+                            for (int y = pMin.y; y <= pMax.y; ++y)
+                                for (int x = pMin.x; x <= pMax.x; ++x) {
+                                    // Add visible point to grid cell $(x, y, z)$
+                                    int h = Hash(Point3i(x, y, z)) % hashSize;
+                                    CHECK_GE(h, 0);
+                                    SPPMPixelListNode *node =
+                                        scratchBuffer.Alloc<SPPMPixelListNode>();
+                                    node->pixel = &pixel;
+
+                                    // Atomically add _node_ to the start of _grid[h]_'s
+                                    // linked list
+                                    node->next = grid[h];
+                                    while (
+                                        !grid[h].compare_exchange_weak(node->next, node))
+                                        ;
+                                }
+                        gridCellsPerVisiblePoint << (1 + pMax.x - pMin.x) *
+                                                        (1 + pMax.y - pMin.y) *
+                                                        (1 + pMax.z - pMin.z);
+                    }
+                }
+            });
+        } else if (lookup == SPPMLookup::VisiblePoints) {
+            // CausticsKit, visiblepoints: build the visible points' map
+            if (!visiblePointMap.build(visiblePoints, csk::Radius::deposited()))
+                deviceError();
+            vpView = visiblePointMap.view<SPPMPixel *>();
+            visiblePointsIndexed += vpView.n;
         }
 
-        // Compute resolution of SPPM grid in each dimension
-        int gridRes[3];
-        Vector3f diag = gridBounds.Diagonal();
-        Float maxDiag = MaxComponentValue(diag);
-        int baseGridRes = int(maxDiag / maxRadius);
-        for (int i = 0; i < 3; ++i)
-            gridRes[i] = std::max<int>(baseGridRes * diag[i] / maxDiag, 1);
-
-        // Add visible points to SPPM grid
-        ParallelFor2D(pixelBounds, [&](Bounds2i tileBounds) {
-            ScratchBuffer &scratchBuffer = threadScratchBuffers.Get();
-            for (Point2i pPixel : tileBounds) {
-                SPPMPixel &pixel = pixels[pPixel];
-                if (pixel.vp.beta) {
-                    // Add pixel's visible point to applicable grid cells
-                    // Find grid cell bounds for pixel's visible point, _pMin_ and _pMax_
-                    Float r = pixel.radius;
-                    Point3i pMin, pMax;
-                    ToGrid(pixel.vp.p - Vector3f(r, r, r), gridBounds, gridRes, &pMin);
-                    ToGrid(pixel.vp.p + Vector3f(r, r, r), gridBounds, gridRes, &pMax);
-
-                    for (int z = pMin.z; z <= pMax.z; ++z)
-                        for (int y = pMin.y; y <= pMax.y; ++y)
-                            for (int x = pMin.x; x <= pMax.x; ++x) {
-                                // Add visible point to grid cell $(x, y, z)$
-                                int h = Hash(Point3i(x, y, z)) % hashSize;
-                                CHECK_GE(h, 0);
-                                SPPMPixelListNode *node =
-                                    scratchBuffer.Alloc<SPPMPixelListNode>();
-                                node->pixel = &pixel;
-
-                                // Atomically add _node_ to the start of _grid[h]_'s
-                                // linked list
-                                node->next = grid[h];
-                                while (!grid[h].compare_exchange_weak(node->next, node))
-                                    ;
-                            }
-                    gridCellsPerVisiblePoint << (1 + pMax.x - pMin.x) *
-                                                    (1 + pMax.y - pMin.y) *
-                                                    (1 + pMax.z - pMin.z);
-                }
-            }
-        });
-
+        PBRT_PROFILING(prof.Begin("walk");)
+        PBRT_ORACLE_DUPS(OracleDups<SPPMPixel> dups(pixels, hashSize, iter, lookup);)
         // Trace photons and accumulate contributions
         // Create per-thread scratch buffers for photon shooting
         ThreadLocal<ScratchBuffer> photonShootScratchBuffers(
             []() { return ScratchBuffer(); });
 
-        ParallelFor(0, photonsPerIteration, [&](int64_t start, int64_t end) {
+        auto tracePhotons = [&](int64_t start, int64_t end) {
             // Follow photon paths for photon index range _start_ - _end_
             ScratchBuffer &scratchBuffer = photonShootScratchBuffers.Get();
             Sampler sampler = threadSamplers.Get();
+            // CausticsKit, photons: the range's photons, keyed by its first, so the map
+            // does not depend on the threads
+            std::optional<csk::PhotonDeposits<SPPMPhoton>::Block> block;
+            if (lookup == SPPMLookup::Photons)
+                block.emplace(photons.block(uint32_t(start)));
             for (int64_t photonIndex = start; photonIndex < end; ++photonIndex) {
                 // Follow photon path for _photonIndex_
                 // Define sampling lambda functions for photon shooting
                 uint64_t haltonIndex =
                     (uint64_t)iter * (uint64_t)photonsPerIteration + photonIndex;
                 int haltonDim = 0;
+                // CausticsKit: past the last prime, as photons.h's PhotonSampler
                 auto Sample1D = [&]() {
-                    Float u = ScrambledRadicalInverse(haltonDim, haltonIndex,
-                                                      (*digitPermutations)[haltonDim]);
+                    int d = haltonDim < PrimeTableSize
+                                ? haltonDim
+                                : 2 + (haltonDim - 2) % (PrimeTableSize - 2);
+                    Float u =
+                        ScrambledRadicalInverse(d, haltonIndex, (*digitPermutations)[d]);
                     ++haltonDim;
                     return u;
                 };
 
                 auto Sample2D = [&]() {
-                    Point2f u{
-                        ScrambledRadicalInverse(haltonDim, haltonIndex,
-                                                (*digitPermutations)[haltonDim]),
-                        ScrambledRadicalInverse(haltonDim + 1, haltonIndex,
-                                                (*digitPermutations)[haltonDim + 1])};
-                    haltonDim += 2;
-                    return u;
+                    Float u = Sample1D();
+                    return Point2f(u, Sample1D());
                 };
 
                 // Choose light to shoot photon from
@@ -3110,18 +3300,84 @@ void SPPMIntegrator::Render() {
                                        (p_l * les->pdfPos * les->pdfDir);
                 if (!beta)
                     continue;
+                SampledSpectrum r_u(1.f);
+
+                // CausticsKit: a photon at _p_ arriving along _wi_ with weight _Phi_, on
+                // a surface or in a medium. visiblepoints credits the visible points of
+                // its kind whose balls hold it, as the grid branch does; photons stores
+                // it if a visible point's ball may hold it.
+                auto deposit = [&](Point3f p, Vector3f wi, SampledSpectrum Phi,
+                                   bool volume) {
+                    csk::Vec3f x(p.x, p.y, p.z);
+                    PBRT_PROFILING(dump.Deposit(x, cull);)
+                    if (lookup == SPPMLookup::Photons) {
+                        if (cull.keeps(x))
+                            block->push(
+                                {x, 0,
+                                 uint16_t(volume << 1 | lambda.SecondaryTerminated())},
+                                {wi, Phi, r_u.Average()});
+                        return;
+                    }
+                    auto credit = [&](uint32_t k, float) {
+                        SPPMPixel &pixel = *vpView[k];
+                        if (bool(pixel.vp.phase) != volume)
+                            return;
+                        SampledWavelengths photonLambda = lambda;
+                        if (pixel.vp.secondaryLambdaTerminated)
+                            photonLambda.TerminateSecondary();
+                        RGB Phi_i = film.ToOutputRGB(
+                            pixel.vp.beta * (Phi * pixel.vp.f(wi)) /
+                                SPPMMISDivisor(photonLambda, r_u.Average()),
+                            photonLambda);
+                        for (int i = 0; i < 3; ++i)
+                            pixel.Phi_i[i].Add(Phi_i[i]);
+                        if (!volume)
+                            ++pixel.m;
+                    };
+                    csk::gather(
+                        vpView, csk::Query{x}, csk::Kernel::Uniform,
+                        PBRT_ORACLE_DUPS_VISITOR(dups.VisiblePoints, credit, vpView, p));
+                };
 
                 // Follow photon path through scene and record intersections
                 SurfaceInteraction isect;
                 for (int depth = 0; depth < maxDepth; ++depth) {
                     // Intersect photon ray with scene and return if ray escapes
                     pstd::optional<ShapeIntersection> si = Intersect(photonRay);
+                    // CausticsKit: a real scatter past the first vertex is deposited with
+                    // its weight before sigma_s, which the camera side's tracking holds
+                    if (photonRay.medium && TracesMedia()) {
+                        SampledSpectrum Phi;
+                        pstd::optional<MediumInteraction> scatter =
+                            TrackMedium(photonRay, si ? si->tHit : Infinity, lambda, beta,
+                                        &r_u, &Phi, nullptr);
+                        if (!beta)
+                            break;
+                        if (scatter) {
+                            if (depth > 0)
+                                deposit(scatter->p(), scatter->wo, Phi, true);
+                            // The phase function's direction and pbrt SPPM's roulette
+                            pstd::optional<PhaseFunctionSample> ps =
+                                scatter->phase.Sample_p(scatter->wo, Sample2D());
+                            if (!ps || ps->pdf == 0)
+                                break;
+                            SampledSpectrum bnew = beta * ps->p / ps->pdf;
+                            Float q =
+                                std::max<Float>(0, 1 - bnew.MaxComponentValue() /
+                                                           beta.MaxComponentValue());
+                            if (Sample1D() < q)
+                                break;
+                            beta = bnew / (1 - q);
+                            photonRay = RayDifferential(scatter->SpawnRay(ps->wi));
+                            continue;
+                        }
+                    }
                     if (!si)
                         break;
                     SurfaceInteraction &isect = si->intr;
 
                     ++totalPhotonSurfaceInteractions;
-                    if (depth > 0) {
+                    if (depth > 0 && lookup == SPPMLookup::Grid) {
                         // Add photon contribution to nearby visible points
                         Point3i photonGridIndex;
                         if (ToGrid(isect.p(), gridBounds, gridRes, &photonGridIndex)) {
@@ -3152,7 +3408,10 @@ void SPPMIntegrator::Render() {
                                 ++pixel.m;
                             }
                         }
-                    }
+                    } else if (depth > 0 && isect.material)
+                        // Not at an interface, which pbrt's grid branch credits
+                        // (CAUSTICSKIT.md, "Differences from upstream pbrt")
+                        deposit(isect.p(), -photonRay.d, beta, false);
                     // Sample new photon ray direction
                     // Compute BSDF at photon intersection point
                     BSDF photonBSDF =
@@ -3184,29 +3443,106 @@ void SPPMIntegrator::Render() {
 
                 scratchBuffer.Reset();
             }
-        });
+        };
+        // CausticsKit, photons: add each visible point's photons to its pixel's _Phi_i_
+        // and _m_, one sum a pixel
+        auto gatherPhotons = [&](uint64_t, uint64_t) {
+            csk::PhotonMapView<SPPMPhoton> photonView = photonMap.view<SPPMPhoton>();
+            photonsStored += photonView.n;
+            PBRT_PROFILING(prof.Begin("gather"); prof.Add("pushed", photonView.n);)
+            ParallelFor2D(pixelBounds, [&](Point2i pPixel) {
+                SPPMPixel &p = pixels[pPixel];
+                const SPPMPixel::VisiblePoint &vp = p.vp;
+                if (!vp.beta)
+                    return;
+                RGB Phi_i;
+                int m = 0;
+                // A photon's bits: its secondary wavelengths terminated (1), and in a
+                // medium (2), which only a visible point there takes
+                bool volume = bool(vp.phase);
+                csk::Query q{
+                    csk::Vec3f(vp.p.x, vp.p.y, vp.p.z), 0,
+                    float(volume ? volumeRadius : p.radius PBRT_ORACLE_DUPS(*1.001f))};
+                auto credit = [&](uint32_t i, float) {
+                    uint16_t bits = photonView.host_bits(i);
+                    if (bool(bits & 2) != volume)
+                        return;
+                    const SPPMPhoton &photon = photonView[i];
+                    SampledSpectrum Phi = photon.beta * vp.f(photon.wi);
+                    SampledWavelengths photonLambda = passLambda;
+                    if ((bits & 1) || vp.secondaryLambdaTerminated)
+                        photonLambda.TerminateSecondary();
+                    Phi_i += film.ToOutputRGB(
+                        vp.beta * Phi / SPPMMISDivisor(photonLambda, photon.r_u),
+                        photonLambda);
+                    m += !volume;
+                };
+                csk::gather(
+                    photonView, q, csk::Kernel::Uniform,
+                    PBRT_ORACLE_DUPS_VISITOR(dups.Photons, credit, photonView, p));
+                for (int c = 0; c < 3; ++c)
+                    p.Phi_i[c].Add(Phi_i[c]);
+                p.m += m;
+            });
+        };
+        if (lookup != SPPMLookup::Photons)
+            ParallelFor(0, photonsPerIteration, tracePhotons);
+        else {
+            // CausticsKit, photons: trace, build and gather in as many passes as the
+            // device's memory allows, then unmark the cull mask
+            auto trace = [&](uint64_t first, uint64_t last) {
+                PBRT_PROFILING(prof.Begin("walk");)
+                ParallelFor(first, last, tracePhotons);
+                PBRT_PROFILING(prof.Begin("build");)
+            };
+            if (!photonMap.run_passes(photons, photonsPerIteration,
+                                      csk::Radius::per_query(), trace, gatherPhotons) ||
+                !cullMask.clear())
+                deviceError();
+        }
+        PBRT_PROFILING(prof.Begin("reset");)
         // Reset _threadScratchBuffers_ after tracing photons
         threadScratchBuffers.ForAll([](ScratchBuffer &buffer) { buffer.Reset(); });
 
         progress.Update();
         photonPaths += photonsPerIteration;
 
+        PBRT_PROFILING(prof.Begin("count"); dump.Write(pixels, volumeRadius);)
+        PBRT_PROFILING(prof.CountPixels(pixels); prof.Begin("update");)
         // Update pixel values from this pass's photons
+        // CausticsKit: the volume estimate's kernel, a ball of the iteration's radius
+        // (Jensen and Christensen 1998), its photons the iteration's
+        Float volumeKernel =
+            1 / (photonsPerIteration * Float(4) / 3 * Pi * Pow<3>(volumeRadius));
         ParallelFor2D(pixelBounds, [&](Point2i pPixel) {
             SPPMPixel &p = pixels[pPixel];
+            if (p.vp.phase) {
+                // In a medium: the iteration's volume estimate joins the camera passes'
+                // radiance, which is averaged over the iterations as it is
+                p.Ld += RGB(p.Phi_i[0], p.Phi_i[1], p.Phi_i[2]) * volumeKernel;
+                for (int i = 0; i < 3; ++i)
+                    p.Phi_i[i] = (Float)0;
+            }
             if (int m = p.m.load(std::memory_order_relaxed); m > 0) {
-                // Compute new photon count and search radius given photons
-                Float gamma = (Float)2 / (Float)3;
-                Float nNew = p.n + gamma * m;
-                Float rNew = p.radius * std::sqrt(nNew / (p.n + m));
+                if (lookup == SPPMLookup::Grid) {
+                    // Compute new photon count and search radius given photons
+                    Float gamma = (Float)2 / (Float)3;
+                    Float nNew = p.n + gamma * m;
+                    Float rNew = p.radius * std::sqrt(nNew / (p.n + m));
 
-                // Update $\tau$ for pixel
-                RGB Phi_i(p.Phi_i[0], p.Phi_i[1], p.Phi_i[2]);
-                p.tau = (p.tau + Phi_i) * Sqr(rNew) / Sqr(p.radius);
+                    // Update $\tau$ for pixel
+                    RGB Phi_i(p.Phi_i[0], p.Phi_i[1], p.Phi_i[2]);
+                    p.tau = (p.tau + Phi_i) * Sqr(rNew) / Sqr(p.radius);
 
-                // Set remaining pixel values for next photon pass
-                p.n = nNew;
-                p.radius = rNew;
+                    // Set remaining pixel values for next photon pass
+                    p.n = nNew;
+                    p.radius = rNew;
+                } else {
+                    // CausticsKit: the same update, on the pixel's own fields
+                    csk::radius::sppm_update(p.radius, p.n, p.tau, uint32_t(m),
+                                             RGB(p.Phi_i[0], p.Phi_i[1], p.Phi_i[2]),
+                                             Float(2) / Float(3));
+                }
                 p.m = 0;
                 for (int i = 0; i < 3; ++i)
                     p.Phi_i[i] = (Float)0;
@@ -3214,8 +3550,10 @@ void SPPMIntegrator::Render() {
             // Reset _VisiblePoint_ in pixel
             p.vp.beta = SampledSpectrum(0.);
             p.vp.bsdf = BSDF();
+            p.vp.phase = nullptr;
         });
 
+        PBRT_PROFILING(prof.Begin("output");)
         // Periodically write SPPM image to disk
         if (iter + 1 == nIterations || (iter + 1 <= 64 && IsPowerOf2(iter + 1)) ||
             ((iter + 1) % 64 == 0)) {
@@ -3272,22 +3610,28 @@ void SPPMIntegrator::Render() {
                                                            return v + arena.BytesAllocated();
                                                        });
 #endif
+    PBRT_PROFILING(PrintDeviceStats(device);)
     progress.Done();
     DisconnectFromDisplayServer();
 }
 
-SampledSpectrum SPPMIntegrator::SampleLd(const SurfaceInteraction &intr, const BSDF &b,
+SampledSpectrum SPPMIntegrator::SampleLd(const Interaction &intr, const BSDF *bsdf,
                                          SampledWavelengths &lambda, Sampler sampler,
                                          LightSampler lightSampler) const {
-    const BSDF *bsdf = &b;
     // Initialize _LightSampleContext_ for light sampling
-    LightSampleContext ctx(intr);
-    // Try to nudge the light sampling position to correct side of the surface
-    BxDFFlags flags = bsdf->Flags();
-    if (IsReflective(flags) && !IsTransmissive(flags))
-        ctx.pi = intr.OffsetRayOrigin(intr.wo);
-    else if (IsTransmissive(flags) && !IsReflective(flags))
-        ctx.pi = intr.OffsetRayOrigin(-intr.wo);
+    // CausticsKit: or, without a BSDF, at a medium's scatter
+    // (VolPathIntegrator::SampleLd)
+    LightSampleContext ctx;
+    if (bsdf) {
+        ctx = LightSampleContext(intr.AsSurface());
+        // Try to nudge the light sampling position to correct side of the surface
+        BxDFFlags flags = bsdf->Flags();
+        if (IsReflective(flags) && !IsTransmissive(flags))
+            ctx.pi = intr.OffsetRayOrigin(intr.wo);
+        else if (IsTransmissive(flags) && !IsReflective(flags))
+            ctx.pi = intr.OffsetRayOrigin(-intr.wo);
+    } else
+        ctx = LightSampleContext(intr);
 
     // Choose a light source for the direct lighting calculation
     Float u = sampler.Get1D();
@@ -3304,9 +3648,19 @@ SampledSpectrum SPPMIntegrator::SampleLd(const SurfaceInteraction &intr, const B
         return {};
 
     // Evaluate BSDF for light sample and check light visibility
+    // CausticsKit: or the phase function, and the transmittance through media and
+    // interfaces where the lookup traces them (Integrator::Tr)
     Vector3f wo = intr.wo, wi = ls->wi;
-    SampledSpectrum f = bsdf->f(wo, wi) * AbsDot(wi, intr.shading.n);
-    if (!f || !Unoccluded(intr, ls->pLight))
+    PhaseFunction phase = bsdf ? nullptr : intr.AsMedium().phase;
+    SampledSpectrum f = bsdf ? bsdf->f(wo, wi) * AbsDot(wi, intr.AsSurface().shading.n)
+                             : SampledSpectrum(phase.p(wo, wi));
+    if (!f)
+        return {};
+    if (TracesMedia()) {
+        f *= Tr(intr, ls->pLight, lambda);
+        if (!f)
+            return {};
+    } else if (!Unoccluded(intr, ls->pLight))
         return {};
 
     // Return light's contribution to reflected radiance
@@ -3314,7 +3668,7 @@ SampledSpectrum SPPMIntegrator::SampleLd(const SurfaceInteraction &intr, const B
     if (IsDeltaLight(light.Type()))
         return ls->L * f / p_l;
     else {
-        Float p_b = bsdf->PDF(wo, wi);
+        Float p_b = bsdf ? bsdf->PDF(wo, wi) : phase.PDF(wo, wi);
         Float w_l = PowerHeuristic(1, p_l, 1, p_b);
         return w_l * ls->L * f / p_l;
     }
@@ -3323,9 +3677,12 @@ SampledSpectrum SPPMIntegrator::SampleLd(const SurfaceInteraction &intr, const B
 std::string SPPMIntegrator::ToString() const {
     return StringPrintf("[ SPPMIntegrator camera: %s initialSearchRadius: %f "
                         "maxDepth: %d photonsPerIteration: %d "
-                        "colorSpace: %s digitPermutations: (elided) ]",
+                        "colorSpace: %s digitPermutations: (elided) lookup: %s ]",
                         camera, initialSearchRadius, maxDepth, photonsPerIteration,
-                        *colorSpace);
+                        *colorSpace,
+                        lookup == SPPMLookup::Grid            ? "grid"
+                        : lookup == SPPMLookup::VisiblePoints ? "visiblepoints"
+                                                              : "photons");
 }
 
 std::unique_ptr<SPPMIntegrator> SPPMIntegrator::Create(
@@ -3334,10 +3691,22 @@ std::unique_ptr<SPPMIntegrator> SPPMIntegrator::Create(
     int maxDepth = parameters.GetOneInt("maxdepth", 5);
     int photonsPerIter = parameters.GetOneInt("photonsperiteration", -1);
     Float radius = parameters.GetOneFloat("radius", 1.f);
+    Float volumeRadius = parameters.GetOneFloat("volumeradius", radius);
     int seed = parameters.GetOneInt("seed", Options->seed);
+    std::string lookupName = parameters.GetOneString("lookup", "grid");
+    SPPMLookup lookup = SPPMLookup::Grid;
+    if (lookupName == "visiblepoints")
+        lookup = SPPMLookup::VisiblePoints;
+    else if (lookupName == "photons")
+        lookup = SPPMLookup::Photons;
+    else if (lookupName != "grid")
+        ErrorExit(loc,
+                  "%s: SPPM lookup unknown; use \"grid\", \"visiblepoints\" or "
+                  "\"photons\".",
+                  lookupName);
     return std::make_unique<SPPMIntegrator>(camera, sampler, aggregate, lights,
-                                            photonsPerIter, maxDepth, radius, seed,
-                                            colorSpace);
+                                            photonsPerIter, maxDepth, radius,
+                                            volumeRadius, seed, colorSpace, lookup);
 }
 
 // FunctionIntegrator Method Definitions

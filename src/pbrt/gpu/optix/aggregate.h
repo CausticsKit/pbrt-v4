@@ -1,6 +1,7 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): the OptiX context's accessor.
 
 #ifndef PBRT_GPU_OPTIX_AGGREGATE_H
 #define PBRT_GPU_OPTIX_AGGREGATE_H
@@ -37,6 +38,8 @@ class OptiXAggregate : public WavefrontAggregate {
                    const std::vector<pbrt::Material> &materials);
 
     Bounds3f Bounds() const { return bounds; }
+    // CausticsKit: for the library's maps on RT cores (causticskit.h)
+    OptixDeviceContext Context() const { return optixContext; }
 
     void IntersectClosest(int maxRays, const RayQueue *rayQueue,
                           EscapedRayQueue *escapedRayQueue,

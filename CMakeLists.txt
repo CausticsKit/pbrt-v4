@@ -1,4 +1,6 @@
 # pbrt-v4 top-level CMakeLists.txt
+# Modified by CausticsKit (2026): links CausticsKit; re-embeds the PTX when its wrapper
+# changes; the options of its measurement builds.
 
 cmake_minimum_required (VERSION 3.12)
 
@@ -21,6 +23,8 @@ option (PBRT_BUILD_NATIVE_EXECUTABLE "Build executable optimized for CPU archite
 option (PBRT_DBG_LOGGING "Enable (very verbose!) debug logging" OFF)
 option (PBRT_NVTX "Insert NVTX annotations for NVIDIA Profiling and Debugging Tools" OFF)
 option (PBRT_NVML "Use NVML for GPU performance measurement" OFF)
+option (PBRT_CSK_PROFILE "CausticsKit: SPPM's and the hybrid's phase timers (csk/prof/run.py)" OFF)
+option (PBRT_CSK_ORACLE_DUPS "CausticsKit: upstream's duplicate credits in SPPM's library lookups (csk/c4/c4.py)" OFF)
 option (PBRT_USE_PREGENERATED_RGB_TO_SPECTRUM_TABLES "Use pregenerated rgbspectrum_*.cpp files rather than running rgb2spec_opt to generate them at build time" OFF)
 set (PBRT_OPTIX_PATH $ENV{PBRT_OPTIX_PATH} CACHE PATH "Path to OptiX SDK")
 set (PBRT_GPU_SHADER_MODEL "" CACHE STRING "")
@@ -97,6 +101,12 @@ endif ()
 if (PBRT_DBG_LOGGING)
   list (APPEND PBRT_DEFINITIONS "PBRT_DBG_LOGGING")
 endif ()
+if (PBRT_CSK_PROFILE)
+  list (APPEND PBRT_DEFINITIONS "PBRT_CSK_PROFILE")
+endif ()
+if (PBRT_CSK_ORACLE_DUPS)
+  list (APPEND PBRT_DEFINITIONS "PBRT_CSK_ORACLE_DUPS")
+endif ()
 
 #######################################
 ## ext
@@ -117,6 +127,14 @@ else ()
   set_property (TARGET IlmThread Iex OpenEXR
                 PROPERTY FOLDER "ext/OpenEXR")
 endif ()
+
+# CausticsKit, the photon map under SPPMIntegrator; its install prefix goes in
+# CMAKE_PREFIX_PATH (or CausticsKit_DIR). Installed tools keep its runtime's directory
+# in their RPATH, wherever it is installed.
+find_package (CausticsKit 0.7 REQUIRED CONFIG)
+get_target_property (CAUSTICSKIT_RUNTIME CausticsKit::runtime LOCATION)
+get_filename_component (CAUSTICSKIT_RUNTIME_DIR ${CAUSTICSKIT_RUNTIME} DIRECTORY)
+list (APPEND CMAKE_INSTALL_RPATH ${CAUSTICSKIT_RUNTIME_DIR})
 
 ########################################
 # os/compiler-specific stuff
@@ -214,6 +232,10 @@ of CUDA installed, please update your PATH.")
         message (WARNING "Found CUDA but PBRT_OPTIX_PATH is not set. Disabling GPU compilation.")
     else ()
         enable_language (CUDA)
+        # CausticsKit: the wavefront path's SPPM uses the library's GPU runtime, and the
+        # process has one CUDA runtime, the shared one that runtime links
+        find_package (CausticsKit REQUIRED CONFIG COMPONENTS gpu)
+        set (CMAKE_CUDA_RUNTIME_LIBRARY Shared)
         list (APPEND PBRT_DEFINITIONS "PBRT_BUILD_GPU_RENDERER")
         if (PBRT_NVTX)
             list (APPEND PBRT_DEFINITIONS "NVTX")
@@ -363,6 +385,7 @@ of CUDA installed, please update your PATH.")
               -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bin2c_wrapper.cmake
             VERBATIM
             DEPENDS "${lib_name}" $<TARGET_OBJECTS:${lib_name}>
+                    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bin2c_wrapper.cmake
             COMMENT "Embedding PTX generated from ${cuda_file}"
           )
           set (${output_var} ${embedded_file})
@@ -599,6 +622,7 @@ SET (PBRT_CPU_SOURCE
 SET (PBRT_CPU_SOURCE_HEADERS
   src/pbrt/cpu/aggregates.h
   src/pbrt/cpu/integrators.h
+  src/pbrt/cpu/oracledups.h
   src/pbrt/cpu/primitive.h
   src/pbrt/cpu/render.h
 )
@@ -607,9 +631,12 @@ SET (PBRT_WAVEFRONT_SOURCE
   src/pbrt/wavefront/aggregate.cpp
   src/pbrt/wavefront/camera.cpp
   src/pbrt/wavefront/film.cpp
+  src/pbrt/wavefront/hybrid.cpp
   src/pbrt/wavefront/integrator.cpp
   src/pbrt/wavefront/media.cpp
+  src/pbrt/wavefront/photons.cpp
   src/pbrt/wavefront/samples.cpp
+  src/pbrt/wavefront/sppm.cpp
   src/pbrt/wavefront/surfscatter.cpp
   src/pbrt/wavefront/subsurface.cpp
   src/pbrt/wavefront/wavefront.cpp
@@ -617,8 +644,12 @@ SET (PBRT_WAVEFRONT_SOURCE
 
 SET (PBRT_WAVEFRONT_SOURCE_HEADERS
   src/pbrt/wavefront/aggregate.h
+  src/pbrt/wavefront/causticskit.h
+  src/pbrt/wavefront/hybrid.h
   src/pbrt/wavefront/integrator.h
   src/pbrt/wavefront/intersect.h
+  src/pbrt/wavefront/photons.h
+  src/pbrt/wavefront/sppm.h
   src/pbrt/wavefront/wavefront.h
   src/pbrt/wavefront/workitems.h
   src/pbrt/wavefront/workitems.soa
@@ -682,6 +713,7 @@ SET (PBRT_UTIL_SOURCE_HEADERS
   src/pbrt/util/color.h
   src/pbrt/util/colorspace.h
   src/pbrt/util/containers.h
+  src/pbrt/util/cskprofile.h
   src/pbrt/util/display.h
   src/pbrt/util/error.h
   src/pbrt/util/file.h
@@ -798,6 +830,8 @@ if (PBRT_CUDA_ENABLED)
   )
 
   cuda_compile_and_embed (PBRT_EMBEDDED_PTX src/pbrt/gpu/optix/optix.cu optix.cu)
+  # CausticsKit: its headers, which integrator.h includes
+  target_link_libraries (optix.cu PRIVATE CausticsKit::core)
 endif ()
 
 source_group ("Source Files" FILES ${PBRT_SOURCE})
@@ -897,11 +931,12 @@ target_include_directories (pbrt_lib PUBLIC
 
 if (PBRT_CUDA_ENABLED AND PBRT_OPTIX_PATH)
     target_include_directories (pbrt_lib SYSTEM PUBLIC ${PBRT_OPTIX_PATH}/include)
+    target_link_libraries (pbrt_lib PRIVATE CausticsKit::gpu)  # CausticsKit
 endif ()
 
 target_compile_options (pbrt_lib PUBLIC ${PBRT_CXX_FLAGS})
 
-target_link_libraries (pbrt_lib PRIVATE OpenEXR::OpenEXR pbrt_warnings pbrt_opt $<$<BOOL:PBRT_CUDA_ENABLED>:cuda_build_configuration>)
+target_link_libraries (pbrt_lib PRIVATE OpenEXR::OpenEXR CausticsKit::runtime pbrt_warnings pbrt_opt $<$<BOOL:PBRT_CUDA_ENABLED>:cuda_build_configuration>)
 
 add_sanitizers (pbrt_lib)
 

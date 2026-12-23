@@ -1,0 +1,7 @@
+#!/bin/sh
+# Run a CPU-heavy command (build, test, render) under the shared CPU lock. A timing session
+# holds the gate, so new heavy commands wait at it instead of starving the timing.
+L=$(cd "$(dirname "$0")/../.." && pwd)/out
+mkdir -p "$L"
+flock -s "$L/gate.lock" true
+exec flock -s "$L/cpu.lock" "$@"

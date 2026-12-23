@@ -1,0 +1,19 @@
+#!/bin/sh
+# Run a timing session alone: close the gate to new heavy commands, wait for running ones
+# (exclusive CPU lock), then wait for 60 s with under 10% of all CPUs busy (at most 10 min;
+# the level is logged either way).
+L=$(cd "$(dirname "$0")/../.." && pwd)/out
+mkdir -p "$L"
+exec flock -x "$L/gate.lock" flock -x "$L/cpu.lock" sh -c '
+  python3 - <<PY
+import time, sys
+def snap():
+    v = list(map(int, open("/proc/stat").readline().split()[1:])); return sum(v), v[3] + v[4]
+ok = waited = 0; busy = 1.0
+while ok < 60 and waited < 600:
+    t0, i0 = snap(); time.sleep(5); t1, i1 = snap(); waited += 5
+    busy = 1 - (i1 - i0) / max(1, t1 - t0)
+    ok = ok + 5 if busy < 0.10 else 0
+print(f"timing: idle wait {waited} s, last 5 s busy {busy:.1%}" + ("" if ok >= 60 else " (NOT IDLE, proceeding)"), file=sys.stderr)
+PY
+  exec "$@"' sh "$@"

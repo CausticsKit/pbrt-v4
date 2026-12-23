@@ -6,3 +6,5 @@ src/build
 .ipynb_checkpoints/
 *build*/
 .cache/
+# CausticsKit (2026): what the scripts in csk/ write
+/out/

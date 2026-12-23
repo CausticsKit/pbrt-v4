@@ -1,6 +1,8 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): wingdi.h's RGB, which <cuda/atomic> brings on Windows,
+// undefined; <cuda/atomic> in nvcc's host pass too.
 
 #ifndef PBRT_WAVEFRONT_WORKQUEUE_H
 #define PBRT_WAVEFRONT_WORKQUEUE_H
@@ -19,18 +21,24 @@
 
 #ifdef __CUDACC__
 
+// Only the device pass takes the legacy path: libcu++ declares __device__ constants that
+// nvcc's host stub registers by name, so the host pass includes <cuda/atomic> too
 #ifdef PBRT_IS_WINDOWS
-#if (__CUDA_ARCH__ < 700)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
 #define PBRT_USE_LEGACY_CUDA_ATOMICS
 #endif
 #else
-#if (__CUDA_ARCH__ < 600)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 600)
 #define PBRT_USE_LEGACY_CUDA_ATOMICS
 #endif
 #endif  // PBRT_IS_WINDOWS
 
 #ifndef PBRT_USE_LEGACY_CUDA_ATOMICS
 #include <cuda/atomic>
+// libcu++ includes <windows.h> on Windows
+#ifdef RGB
+#undef RGB
+#endif  // RGB
 #endif
 
 #endif  // __CUDACC__

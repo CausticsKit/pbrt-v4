@@ -1,6 +1,7 @@
 // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
+// Modified by CausticsKit (2026): the hybrid's pick uniform, one more dimension a depth.
 
 #include <pbrt/pbrt.h>
 
@@ -35,8 +36,8 @@ void WavefrontPathIntegrator::GenerateRaySamples(int wavefrontDepth, int sampleI
     ForAllQueued(
         desc.c_str(), rayQueue, maxQueueSize, PBRT_CPU_GPU_LAMBDA(const RayWorkItem w) {
             // Generate samples for ray segment at current sample index
-            // Find first sample dimension
-            int dimension = 6 + 7 * w.depth;
+            // Find first sample dimension (CausticsKit: the hybrid's pick takes one more)
+            int dimension = 6 + (hybrid ? 8 : 7) * w.depth;
             if (haveSubsurface)
                 dimension += 3 * w.depth;
 
@@ -53,6 +54,8 @@ void WavefrontPathIntegrator::GenerateRaySamples(int wavefrontDepth, int sampleI
             rs.indirect.uc = pixelSampler.Get1D();
             rs.indirect.u = pixelSampler.Get2D();
             rs.indirect.rr = pixelSampler.Get1D();
+            if (hybrid)
+                hybrid->u[w.pixelIndex] = pixelSampler.Get1D();
             // Possibly initialize subsurface subsurface samples in _rs_
             rs.haveSubsurface = haveSubsurface;
             if (haveSubsurface) {
